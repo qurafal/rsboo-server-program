@@ -1,0 +1,1 @@
+"""RAG package: build and query the hospital knowledge base."""

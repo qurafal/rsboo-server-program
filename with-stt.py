@@ -1,3 +1,6 @@
+# DEPRECATED: Replaced by laptop_test.py
+# This file is kept for reference. Use laptop_test.py for local testing.
+# It still uses the old Ollama-based pipeline and divergent config.
 import asyncio
 import os
 import requests
@@ -8,7 +11,7 @@ from rvc_python.infer import RVCInference
 
 # ==================== KONFIGURASI ====================
 OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5:3b"  # Atau 7b sesuai pilihanmu sebelumnya
+MODEL_NAME = "qwen2.5:7b"  # Atau 7b sesuai pilihanmu sebelumnya
 VOICE = "id-ID-GadisNeural"
 
 TTS_AUDIO_FILE = "temp_edge_tts.wav"
