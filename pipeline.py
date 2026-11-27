@@ -1,28 +1,36 @@
 """Shared pipeline: STT -> RAG -> LLM -> TTS+RVC -> PCM bytes.
 
-Imported by both esp32_server.py and laptop_test.py.
-RVC model is loaded once at module import for performance.
+Imported by tests and server.py.
+RVC model and WhisperModel are loaded once at first use for performance.
 """
 from __future__ import annotations
 
 import asyncio
+import io
+import shutil
 import tempfile
+import wave
 from pathlib import Path
 from typing import Optional
 
-import edge_tts
 import numpy as np
 import soundfile as sf
-import speech_recognition as sr
+from faster_whisper import WhisperModel
+from gtts import gTTS
 from openai import OpenAI
+from pydub import AudioSegment
 from rvc_python.infer import RVCInference
 
 from config import settings
 
 ROOT = Path(__file__).resolve().parent
 
+# pydub needs ffmpeg to convert gTTS MP3 -> WAV
+_FFMPEG = shutil.which("ffmpeg") or r"C:\ffmpeg\bin\ffmpeg.exe"
+AudioSegment.converter = _FFMPEG
+
 # ---------------------------------------------------------------------------
-# RVC model (loaded once at import)
+# RVC model (loaded once at first use)
 # ---------------------------------------------------------------------------
 _rvc: Optional[RVCInference] = None
 _rvc_ready = False
@@ -50,6 +58,38 @@ def _init_rvc() -> None:
 
 
 # ---------------------------------------------------------------------------
+# WhisperModel (loaded once at first use)
+# ---------------------------------------------------------------------------
+_whisper: Optional[WhisperModel] = None
+_whisper_ready = False
+
+
+def _init_whisper() -> None:
+    """Load the Faster-Whisper model once. Called lazily on first use."""
+    global _whisper, _whisper_ready
+    if _whisper_ready:
+        return
+    try:
+        _whisper = WhisperModel(
+            settings.whisper_model_size,
+            device="cuda",
+            compute_type="float16",
+        )
+    except Exception as e:
+        print(f"[Whisper] Failed to load model on cuda: {e}")
+        try:
+            _whisper = WhisperModel(
+                settings.whisper_model_size,
+                device="cpu",
+                compute_type="int8",
+            )
+        except Exception as e2:
+            print(f"[Whisper] Failed to load model on cpu: {e2}")
+            _whisper = None
+    _whisper_ready = True
+
+
+# ---------------------------------------------------------------------------
 # 9Router LLM client
 # ---------------------------------------------------------------------------
 def _get_llm_client() -> OpenAI:
@@ -72,18 +112,42 @@ SYSTEM_PROMPT = (
 
 
 # ---------------------------------------------------------------------------
-# STT
+# STT (Faster-Whisper lokal)
 # ---------------------------------------------------------------------------
+def _pcm_to_float32(audio_bytes: bytes, sample_rate: int = 16000) -> np.ndarray:
+    """Convert raw int16 PCM bytes to float32 numpy array (mono)."""
+    if not audio_bytes:
+        return np.array([], dtype=np.float32)
+    samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+    samples /= 32768.0
+    return samples
+
+
 def transcribe(audio_bytes: bytes) -> str:
-    """Convert PCM 16-bit 16kHz mono bytes to text via Google Speech API."""
-    recognizer = sr.Recognizer()
-    audio_data = sr.AudioData(audio_bytes, sample_rate=16000, sample_width=2)
-    try:
-        return recognizer.recognize_google(audio_data, language="id-ID")
-    except sr.UnknownValueError:
+    """Transcribe PCM 16-bit 16kHz mono audio using local Faster-Whisper.
+
+    Returns the transcribed text in Indonesian, or "" on any error so the
+    caller never crashes if Whisper is unavailable.
+    """
+    if not audio_bytes:
         return ""
+
+    _init_whisper()
+    if _whisper is None:
+        print("[STT] Whisper model not available.")
+        return ""
+
+    try:
+        audio = _pcm_to_float32(audio_bytes, settings.ws_sample_rate)
+        segments, _info = _whisper.transcribe(
+            audio,
+            language="id",
+            vad_filter=False,
+        )
+        text = " ".join(seg.text for seg in segments).strip()
+        return text
     except Exception as e:
-        print(f"[STT] Error: {e}")
+        print(f"[STT] Whisper error: {e}")
         return ""
 
 
@@ -101,8 +165,6 @@ def retrieve_context(query: str) -> str:
 # LLM
 # ---------------------------------------------------------------------------
 def generate_response(prompt: str, context: str = "") -> str:
-    """Generate a response using 9Router (OpenAI-compatible API),
-    falling back to local Ollama if 9Router is unavailable."""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if context:
         messages.append(
@@ -110,22 +172,22 @@ def generate_response(prompt: str, context: str = "") -> str:
         )
     messages.append({"role": "user", "content": prompt})
 
-    # --- Try 9Router first ---
-    try:
-        client = _get_llm_client()
-        resp = client.chat.completions.create(
-            model=settings.ninerouter_model,
-            messages=messages,
-            max_tokens=512,
-            temperature=0.7,
-        )
-        content = resp.choices[0].message.content or ""
-        if content.strip():
-            return content
-    except Exception as e:
-        print(f"[LLM] 9Router error: {e}")
+    # --- 9Router ---
+    # try:
+    #     client = _get_llm_client()
+    #     resp = client.chat.completions.create(
+    #         model=settings.ninerouter_model,
+    #         messages=messages,
+    #         max_tokens=512,
+    #         temperature=0.7,
+    #     )
+    #     content = resp.choices[0].message.content or ""
+    #     if content.strip():
+    #         return content
+    # except Exception as e:
+    #     print(f"[LLM] 9Router error: {e}")
 
-    # --- Fallback to local Ollama ---
+    # --- Local Ollama ---
     try:
         ollama_client = OpenAI(
             base_url=settings.ollama_base_url,
@@ -141,7 +203,7 @@ def generate_response(prompt: str, context: str = "") -> str:
         if content.strip():
             return content
     except Exception as e:
-        print(f"[LLM] Ollama fallback error: {e}")
+        print(f"[LLM] Ollama error: {e}")
 
     return "Maaf, terjadi kesalahan koneksi ke layanan AI. Coba lagi sebentar."
 
@@ -150,37 +212,53 @@ def generate_response(prompt: str, context: str = "") -> str:
 # TTS + RVC
 # ---------------------------------------------------------------------------
 async def synthesize_voice(text: str) -> bytes:
-    """Text -> Edge TTS WAV -> RVC -> 16kHz mono PCM bytes."""
+    """Text -> gTTS MP3 -> WAV -> RVC -> 16kHz mono PCM bytes."""
     _init_rvc()
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        tts_out = tmp / "tts.wav"
+        tts_mp3 = tmp / "tts.mp3"
+        tts_wav = tmp / "tts.wav"
         rvc_out = tmp / "rvc.wav"
 
-        # Edge TTS
+        # gTTS (text -> MP3)
         try:
-            communicate = edge_tts.Communicate(
-                text, settings.edge_tts_voice, rate=settings.edge_tts_rate
-            )
-            await communicate.save(str(tts_out))
+            tts = gTTS(text, lang="id", slow=False)
+            tts.save(str(tts_mp3))
         except Exception as e:
-            print(f"[TTS] Edge TTS error: {e}")
-            # Return silence so the app doesn't crash; text response is still valid
+            print(f"[TTS] gTTS error: {e}")
+            silence = np.zeros(settings.ws_sample_rate, dtype=np.int16)
+            return silence.tobytes()
+
+        # MP3 -> WAV at 16kHz mono (pydub needs ffmpeg; also resamples so
+        # playback isn't slow-mo when gTTS source is ~22kHz)
+        try:
+            sound = AudioSegment.from_mp3(str(tts_mp3))
+            sound = sound.set_frame_rate(settings.ws_sample_rate).set_channels(1)
+            sound.export(str(tts_wav), format="wav")
+        except Exception as e:
+            print(f"[TTS] MP3->WAV conversion error: {e}")
             silence = np.zeros(settings.ws_sample_rate, dtype=np.int16)
             return silence.tobytes()
 
         # RVC conversion
         if _rvc_ready and (ROOT / settings.rvc_model_path).exists():
-            _rvc.infer_file(str(tts_out), str(rvc_out))
+            _rvc.infer_file(str(tts_wav), str(rvc_out))
         else:
             # Fallback: use TTS output directly
-            rvc_out = tts_out
+            rvc_out = tts_wav
 
-        # Resample to 16kHz mono PCM
-        audio, _ = sf.read(str(rvc_out))
+        # Convert to int16 PCM bytes, resampling RVC output to 16kHz mono
+        audio, sr = sf.read(str(rvc_out))
         if audio.ndim > 1:
             audio = audio.mean(axis=1)  # mono
+        if sr != settings.ws_sample_rate:
+            num_samples = int(round(len(audio) * settings.ws_sample_rate / sr))
+            audio = np.interp(
+                np.linspace(0, len(audio) - 1, num_samples),
+                np.arange(len(audio)),
+                audio,
+            ).astype(np.float64)
         # soundfile reads as float64; convert to int16
         audio = np.clip(audio, -1.0, 1.0)
         pcm = (audio * 32767).astype(np.int16)

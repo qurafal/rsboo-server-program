@@ -20,10 +20,14 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_model: str = "qwen2.5:7b"
 
-    # STT (Google Speech free tier - requires internet)
-    google_application_credentials: str = ""
+    # HTTP server (Faster-Whisper STT + LLM + RAG)
+    server_host: str = "0.0.0.0"
+    server_port: int = 8000
+    device_token: str = "esp32-local-token"
+    whisper_model_size: str = "small"
+    enable_tts: bool = False
 
-    # Edge TTS
+    # Edge TTS (used only when enable_tts=True)
     edge_tts_voice: str = "id-ID-GadisNeural"
     edge_tts_rate: str = "+15%"
 
@@ -38,9 +42,7 @@ class Settings(BaseSettings):
     chroma_collection: str = "hospital_knowledge"
     rag_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
-    # WebSocket
-    ws_host: str = "0.0.0.0"
-    ws_port: int = 8080
+    # Audio format (PCM)
     ws_sample_rate: int = 16000
     ws_channels: int = 1
     ws_bits_per_sample: int = 16

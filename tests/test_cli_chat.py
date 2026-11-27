@@ -1,12 +1,16 @@
-"""CLI text-input test: text -> LLM (9Router) -> TTS+RVC -> play audio.
+"""CLI chat test: input teks via keyboard -> pipeline -> playback via pygame.
 
-Uses pipeline.py for shared logic and config.py for all settings.
+Induk: main.py (dipindahkan dari root).
 """
 from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pygame
 
@@ -36,7 +40,7 @@ def play_audio(pcm: bytes) -> None:
 
 
 def main() -> None:
-    print("\n=== AI Voice Assistant (9Router + Edge TTS + RVC) ===")
+    print("\n=== AI Voice Assistant (CLI Chat) ===")
     print("Ketik 'exit' untuk keluar.\n")
 
     while True:

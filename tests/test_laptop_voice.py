@@ -1,12 +1,15 @@
-"""Local testing script: mic -> pipeline -> speaker.
+"""Local voice test: mic -> pipeline -> speaker.
 
-Uses PyAudio for microphone input and speaker output.
-Same pipeline as esp32_server.py.
+Induk: laptop_test.py (dipindahkan dari root).
 """
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import numpy as np
 import pyaudio
@@ -42,7 +45,7 @@ def record_until_silence(p: pyaudio.PyAudio) -> bytes:
     buffer = bytearray()
     last_speech: float | None = None
 
-    print("\n🎤 [Mic] Dengarkan... (otomatis berhenti jika diam)")
+    print("\n[Mic] Dengarkan... (otomatis berhenti jika diam)")
 
     try:
         while True:
@@ -96,16 +99,16 @@ def main() -> None:
 
             audio = record_until_silence(p)
             if not audio.strip(b"\x00"):
-                print("❌ Tidak ada suara yang terdeteksi.")
+                print("Tidak ada suara yang terdeteksi.")
                 continue
 
-            print("⏳ Memproses...")
+            print("Processing...")
             response_pcm = asyncio.run(process_turn(audio))
             if not response_pcm:
-                print("❌ Tidak ada respons.")
+                print("Tidak ada respons.")
                 continue
 
-            print("🔊 Memutar respons...")
+            print("Memutar respons...")
             play_pcm(p, response_pcm)
             print()
     finally:
