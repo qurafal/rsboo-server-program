@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     server_port: int = 8000
     device_token: str = "esp32-local-token"
     whisper_model_size: str = "small"
-    enable_tts: bool = False
+    enable_tts: bool = True
 
     # Edge TTS (used only when enable_tts=True)
     edge_tts_voice: str = "id-ID-GadisNeural"

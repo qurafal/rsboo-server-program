@@ -9,12 +9,14 @@ import asyncio
 import io
 import shutil
 import tempfile
+import time
 import wave
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import soundfile as sf
+import torch
 from faster_whisper import WhisperModel
 from gtts import gTTS
 from openai import OpenAI
@@ -22,6 +24,7 @@ from pydub import AudioSegment
 from rvc_python.infer import RVCInference
 
 from config import settings
+from rag.retrieve import Retriever
 
 ROOT = Path(__file__).resolve().parent
 
@@ -41,6 +44,7 @@ def _init_rvc() -> None:
     global _rvc, _rvc_ready
     if _rvc_ready:
         return
+    torch.backends.cudnn.enabled = False
     _rvc = RVCInference(device=settings.rvc_device)
     model_path = ROOT / settings.rvc_model_path
     if model_path.exists():
@@ -55,6 +59,23 @@ def _init_rvc() -> None:
     else:
         print(f"[Warning] RVC model '{settings.rvc_model_path}' not found at {model_path}")
     _rvc_ready = True
+
+
+# ---------------------------------------------------------------------------
+# RAG retriever (loaded once at startup)
+# ---------------------------------------------------------------------------
+_rag_retriever: Optional[Retriever] = None
+_rag_ready = False
+
+
+def _init_rag() -> None:
+    """Load ChromaDB client, collection, and SentenceTransformer once."""
+    global _rag_retriever, _rag_ready
+    if _rag_ready:
+        return
+    _rag_retriever = Retriever()
+    _rag_retriever._ensure()
+    _rag_ready = True
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +108,12 @@ def _init_whisper() -> None:
             print(f"[Whisper] Failed to load model on cpu: {e2}")
             _whisper = None
     _whisper_ready = True
+
+
+def get_whisper() -> Optional[WhisperModel]:
+    """Public accessor for the loaded Whisper model (loaded at startup)."""
+    _init_whisper()
+    return _whisper
 
 
 # ---------------------------------------------------------------------------
@@ -154,11 +181,12 @@ def transcribe(audio_bytes: bytes) -> str:
 # ---------------------------------------------------------------------------
 # RAG
 # ---------------------------------------------------------------------------
-def retrieve_context(query: str) -> str:
-    """Retrieve top-k context from ChromaDB for the query."""
-    from rag.retrieve import retrieve_context as _retrieve
-
-    return _retrieve(query, settings.rag_top_k)
+def retrieve_context(query: str, top_k: int | None = None) -> str:
+    """Retrieve top-k context from ChromaDB for the query (shared retriever)."""
+    _init_rag()
+    if _rag_retriever is None:
+        return ""
+    return _rag_retriever.build_context(query, top_k)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +241,7 @@ def generate_response(prompt: str, context: str = "") -> str:
 # ---------------------------------------------------------------------------
 async def synthesize_voice(text: str) -> bytes:
     """Text -> gTTS MP3 -> WAV -> RVC -> 16kHz mono PCM bytes."""
+    torch.backends.cudnn.enabled = False
     _init_rvc()
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -243,7 +272,11 @@ async def synthesize_voice(text: str) -> bytes:
 
         # RVC conversion
         if _rvc_ready and (ROOT / settings.rvc_model_path).exists():
-            _rvc.infer_file(str(tts_wav), str(rvc_out))
+            try:
+                _rvc.infer_file(str(tts_wav), str(rvc_out))
+            except Exception as e:
+                print(f"[RVC] inference failed ({e}); falling back to raw gTTS audio.")
+                rvc_out = tts_wav
         else:
             # Fallback: use TTS output directly
             rvc_out = tts_wav
@@ -286,3 +319,39 @@ async def process_turn(audio_bytes: bytes) -> bytes:
 
     pcm = await synthesize_voice(response)
     return pcm
+
+
+async def init_all_models() -> None:
+    """Load and warmup all models at server startup.
+
+    Runs Whisper, RAG, and (optionally) RVC initialization plus one short
+    dummy TTS warmup so CUDA/PyTorch memory is allocated before the server
+    is ready to accept requests.
+    """
+    start_all = time.perf_counter()
+    torch.backends.cudnn.enabled = False
+
+    t0 = time.perf_counter()
+    _init_whisper()
+    print(f"[STARTUP] Whisper loaded in {time.perf_counter() - t0:.1f}s")
+
+    t0 = time.perf_counter()
+    _init_rag()
+    print(f"[STARTUP] RAG loaded in {time.perf_counter() - t0:.1f}s")
+
+    if settings.enable_tts:
+        t0 = time.perf_counter()
+        _init_rvc()
+        print(f"[STARTUP] RVC loaded in {time.perf_counter() - t0:.1f}s")
+
+        # Dummy warmup: synthesize one short word so CUDA memory is allocated
+        t0 = time.perf_counter()
+        try:
+            await synthesize_voice("Tes.")
+            print(f"[STARTUP] Warmup done in {time.perf_counter() - t0:.1f}s")
+        except Exception as e:
+            print(f"[STARTUP] Warmup skipped ({e})")
+    else:
+        print("[STARTUP] TTS disabled (enable_tts=False); skipping RVC init and warmup")
+
+    print(f"[STARTUP] All models initialized in {time.perf_counter() - start_all:.1f}s")

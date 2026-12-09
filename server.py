@@ -10,28 +10,66 @@ Endpoints:
 from __future__ import annotations
 
 import io
+import os
 import sys
 import wave
 from pathlib import Path
 
+# Ensure torch bundled DLLs (including cuDNN) are discoverable on Windows
+# so Faster-Whisper / RVC can use CUDA without manual PATH setup.
+_torch_lib_dir = None
+for _p in sys.path:
+    _cand = os.path.join(_p, "torch", "lib")
+    if os.path.isdir(_cand):
+        _torch_lib_dir = _cand
+        break
+if not _torch_lib_dir:
+    _cand = os.path.join(os.path.dirname(sys.executable), "Lib", "site-packages", "torch", "lib")
+    if os.path.isdir(_cand):
+        _torch_lib_dir = _cand
+if _torch_lib_dir:
+    os.environ["PATH"] = _torch_lib_dir + os.pathsep + os.environ.get("PATH", "")
+    # os.add_dll_directory is the Windows-native way to register DLL search paths
+    if hasattr(os, "add_dll_directory"):
+        try:
+            os.add_dll_directory(_torch_lib_dir)
+        except Exception:
+            pass
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import numpy as np
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-from faster_whisper import WhisperModel
+from fastapi.responses import JSONResponse, Response
 import uvicorn
 
 from config import settings
-from pipeline import generate_response, retrieve_context
+from pipeline import (
+    generate_response,
+    get_whisper,
+    init_all_models,
+    retrieve_context,
+    synthesize_voice,
+)
 
-app = FastAPI(title="Hospital Assistant Faster-Whisper Server")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_all_models()
+    print("[Server] Loading Indonesian wordlist for spelling correction...")
+    _id_word_list = _load_indonesian_wordlist()
+    print(f"[Server] Wordlist loaded: {len(_id_word_list)} words.")
+    print(f"[Server] TTS enabled: {settings.enable_tts}")
+    print("[Server] Ready.")
+    yield
+
+app = FastAPI(title="Hospital Assistant Faster-Whisper Server", lifespan=lifespan)
 
 # ---------------------------------------------------------------------------
 # Global model instances (loaded at startup)
 # ---------------------------------------------------------------------------
-_whisper: WhisperModel | None = None
 _id_word_list: set[str] = set()
+LATEST_WAV_BYTES: bytes = b""
 
 
 def _load_indonesian_wordlist() -> set[str]:
@@ -85,35 +123,15 @@ def _correct_spelling(text: str) -> str:
     return " ".join(corrected)
 
 
-@app.on_event("startup")
-async def _startup() -> None:
-    global _whisper, _id_word_list
-    print(f"[Server] Loading Faster-Whisper model: {settings.whisper_model_size} (cuda, float16)...")
-    try:
-        _whisper = WhisperModel(
-            settings.whisper_model_size,
-            device="cuda",
-            compute_type="float16",
-        )
-        print("[Server] WhisperModel loaded on cuda.")
-    except Exception as e_cuda:
-        print(f"[Server] CUDA load failed: {e_cuda}. Falling back to cpu/int8...")
-        try:
-            _whisper = WhisperModel(
-                settings.whisper_model_size,
-                device="cpu",
-                compute_type="int8",
-            )
-            print("[Server] WhisperModel loaded on cpu.")
-        except Exception as e_cpu:
-            print(f"[Server] CPU load failed: {e_cpu}. Whisper unavailable.")
-            _whisper = None
-
-    print("[Server] Loading Indonesian wordlist for spelling correction...")
-    _id_word_list = _load_indonesian_wordlist()
-    print(f"[Server] Wordlist loaded: {len(_id_word_list)} words.")
-    print(f"[Server] TTS enabled: {settings.enable_tts}")
-    print("[Server] Ready.")
+def _pcm_to_wav_bytes(pcm: bytes, sample_rate: int = 16000) -> bytes:
+    """Wrap raw int16 mono PCM bytes into a WAV container in-memory."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +141,7 @@ async def _startup() -> None:
 async def health() -> dict:
     return {
         "status": "ok",
-        "whisper_loaded": _whisper is not None,
+        "whisper_loaded": get_whisper() is not None,
         "whisper_model": settings.whisper_model_size,
         "enable_tts": settings.enable_tts,
     }
@@ -169,11 +187,12 @@ async def transcribe(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail=f"WAV decode error: {e}")
 
     # --- Faster-Whisper transcription ---
-    if _whisper is None:
+    whisper = get_whisper()
+    if whisper is None:
         raise HTTPException(status_code=503, detail="Whisper model not available")
 
     try:
-        segments, info = _whisper.transcribe(
+        segments, info = whisper.transcribe(
             samples,
             language="id",
             vad_filter=True,
@@ -213,13 +232,19 @@ async def transcribe(request: Request) -> JSONResponse:
         raise HTTPException(status_code=500, detail=f"RAG/LLM error: {e}")
 
     # --- TTS (optional) ---
+    global LATEST_WAV_BYTES
+    has_audio = False
     if settings.enable_tts:
-        from pipeline import synthesize_voice_sync
-
         try:
-            _ = synthesize_voice_sync(reply)
+            pcm_bytes = await synthesize_voice(reply)
+            if pcm_bytes:
+                LATEST_WAV_BYTES = _pcm_to_wav_bytes(
+                    pcm_bytes, getattr(settings, "ws_sample_rate", 16000)
+                )
+                print(f"[TTS] Saved WAV: {len(LATEST_WAV_BYTES)} bytes")
+                has_audio = True
         except Exception as e:
-            print(f"[TTS] Skipped due to error: {e}")
+            print(f"[TTS] Error: {e}")
 
     return JSONResponse(
         content={
@@ -229,8 +254,20 @@ async def transcribe(request: Request) -> JSONResponse:
             "raw_text": raw_text,
             "reply": reply,
             "language": "id",
+            "has_audio": has_audio,
+            "audio_url": f"{str(request.base_url).rstrip('/')}/audio/latest" if has_audio else None,
         }
     )
+
+
+@app.get("/audio/latest")
+async def audio_latest(request: Request) -> Response:
+    token = request.headers.get("X-Device-Token", "")
+    if token != settings.device_token:
+        raise HTTPException(status_code=401, detail="Invalid device token")
+    if not LATEST_WAV_BYTES:
+        raise HTTPException(status_code=404, detail="No audio available")
+    return Response(content=LATEST_WAV_BYTES, media_type="audio/wav")
 
 
 if __name__ == "__main__":
