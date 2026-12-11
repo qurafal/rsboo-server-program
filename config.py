@@ -35,12 +35,13 @@ class Settings(BaseSettings):
     beacon_interval: float = 2.0
 
     # Edge TTS (used only when enable_tts=True)
-    edge_tts_voice: str = "id-ID-GadisNeural"
+    edge_tts_voice: str = "id-ID-ArdiNeural"
     edge_tts_rate: str = "+15%"
 
     # RVC
-    rvc_model_path: str = "mi-test.pth"
-    rvc_pitch_shift: int = 6
+    rvc_model_path: str = "Doraemon.pth"
+    rvc_pitch_shift: int = 0
+    rvc_f0_method: str = "rmvpe"
     rvc_index_path: str = ""
     rvc_device: str = "cuda:0"
 

@@ -125,8 +125,9 @@ WS_CHANNELS=1
 WS_BITS_PER_SAMPLE=16
 
 # --- RVC voice ---
-RVC_MODEL_PATH=mi-test.pth
-RVC_PITCH_SHIFT=6
+RVC_MODEL_PATH=Doraemon.pth
+RVC_PITCH_SHIFT=0
+RVC_F0_METHOD=rmvpe
 RVC_INDEX_PATH=
 RVC_DEVICE=cuda:0
 
@@ -249,7 +250,7 @@ rsboo-serverv2/
 ├── data/                # data directory
 ├── img/                 # images
 ├── rag/                 # RAG retrieval module
-├── mi-test.pth          # RVC model
+├── Doraemon.pth                         # RVC model aktif (mi-test.pth = model lama)
 ├── LAPORAN.md           # project report
 ├── audit.md             # audit notes
 └── .kilo/               # Kilo agent config & plans

@@ -51,7 +51,7 @@ def _init_rvc() -> None:
         _rvc.load_model(str(model_path))
         index_path = settings.rvc_index_path
         _rvc.set_params(
-            f0method="pm",
+            f0method=settings.rvc_f0_method,
             f0up_key=settings.rvc_pitch_shift,
             index_path=index_path if index_path and (ROOT / index_path).exists() else "",
             index_rate=0.5,
@@ -281,7 +281,21 @@ async def synthesize_voice(text: str) -> bytes:
             # Fallback: use TTS output directly
             rvc_out = tts_wav
 
-        # Convert to int16 PCM bytes, resampling RVC output to 16kHz mono
+        # Convert to int16 PCM bytes, resampling RVC output to 16kHz mono.
+        # Route through ffmpeg (pydub export) so >8kHz energy is lowpassed;
+        # plain np.interp folds it back as aliasing hiss (extra cempreng).
+        final_wav = tmp / "final16.wav"
+        try:
+            seg = AudioSegment.from_file(str(rvc_out)).set_channels(1)
+            seg.export(
+                str(final_wav),
+                format="wav",
+                parameters=["-ar", str(settings.ws_sample_rate)],
+            )
+            rvc_out = final_wav
+        except Exception as e:
+            print(f"[TTS] ffmpeg resample to 16kHz failed ({e}); decoding as-is.")
+
         audio, sr = sf.read(str(rvc_out))
         if audio.ndim > 1:
             audio = audio.mean(axis=1)  # mono
