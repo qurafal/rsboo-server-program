@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     whisper_model_size: str = "small"
     enable_tts: bool = True
 
+    # UDP broadcast beacon for ESP32-S3 local discovery
+    beacon_enabled: bool = True
+    beacon_bind_ip: str | None = None
+    beacon_broadcast_ip: str = "255.255.255.255"
+    beacon_port: int = 4210
+    beacon_interval: float = 2.0
+
     # Edge TTS (used only when enable_tts=True)
     edge_tts_voice: str = "id-ID-GadisNeural"
     edge_tts_rate: str = "+15%"

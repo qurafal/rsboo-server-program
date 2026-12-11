@@ -53,15 +53,37 @@ from pipeline import (
     synthesize_voice,
 )
 
+from beacon import ServerBeacon
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await init_all_models()
-    print("[Server] Loading Indonesian wordlist for spelling correction...")
-    _id_word_list = _load_indonesian_wordlist()
-    print(f"[Server] Wordlist loaded: {len(_id_word_list)} words.")
-    print(f"[Server] TTS enabled: {settings.enable_tts}")
-    print("[Server] Ready.")
-    yield
+    global beacon
+    beacon = ServerBeacon(
+        service_port=settings.server_port,
+        bind_ip=settings.beacon_bind_ip,
+        broadcast_ip=settings.beacon_broadcast_ip,
+        broadcast_port=settings.beacon_port,
+        interval=settings.beacon_interval,
+    )
+    try:
+        await init_all_models()
+        print("[Server] Loading Indonesian wordlist for spelling correction...")
+        _id_word_list = _load_indonesian_wordlist()
+        print(f"[Server] Wordlist loaded: {len(_id_word_list)} words.")
+        print(f"[Server] TTS enabled: {settings.enable_tts}")
+        if settings.beacon_enabled:
+            beacon.start()
+            print(
+                f"[Beacon] Broadcasting on {beacon.bind_ip}:0 -> "
+                f"{beacon.broadcast_ip}:{beacon.broadcast_port} "
+                f"(port {settings.server_port})"
+            )
+        print("[Server] Ready.")
+        yield
+    finally:
+        if beacon:
+            beacon.stop()
+            print("[Beacon] Stopped.")
 
 app = FastAPI(title="Hospital Assistant Faster-Whisper Server", lifespan=lifespan)
 
@@ -70,6 +92,7 @@ app = FastAPI(title="Hospital Assistant Faster-Whisper Server", lifespan=lifespa
 # ---------------------------------------------------------------------------
 _id_word_list: set[str] = set()
 LATEST_WAV_BYTES: bytes = b""
+beacon: ServerBeacon | None = None
 
 
 def _load_indonesian_wordlist() -> set[str]:
